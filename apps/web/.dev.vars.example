@@ -1,0 +1,35 @@
+# Local Cloudflare Workers development secrets (copy to .dev.vars; never commit .dev.vars)
+BETTER_AUTH_SECRET="replace-with-32-plus-byte-random-secret"
+
+# OAuth Providers (configure the ones you want active; unconfigured providers stay disabled)
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET=""
+
+MICROSOFT_CLIENT_ID=""
+MICROSOFT_CLIENT_SECRET=""
+
+APPLE_CLIENT_ID=""
+APPLE_CLIENT_SECRET=""
+
+LINKEDIN_CLIENT_ID=""
+LINKEDIN_CLIENT_SECRET=""
+
+GITHUB_CLIENT_ID=""
+GITHUB_CLIENT_SECRET=""
+
+# Cloudflare AI Gateway (BYOK token authenticating Worker -> AI Gateway -> GCP Vertex AI)
+CF_AIG_TOKEN=""
+
+# Cloudflare Turnstile (anti-bot protection on public signup/evaluation forms)
+TURNSTILE_SITE_KEY=""
+TURNSTILE_SECRET_KEY=""
+
+# Shared bearer secret for local dev or OIDC token issuer for private Cloud Run render worker
+CLOUD_RUN_SHARED_TOKEN=""
+GCP_RENDER_INVOKER_SA_JSON=""
+
+# NZ / AU Job Market API Keys (optional — public ATS & Freehire work with zero keys)
+ADZUNA_APP_ID=""
+ADZUNA_APP_KEY=""
+TRADEME_CONSUMER_KEY=""
+TRADEME_CONSUMER_SECRET=""

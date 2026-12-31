@@ -1,0 +1,185 @@
+name: Deploy Otto (dev / uat / live)
+
+on:
+  push:
+    branches:
+      - develop
+      - uat
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - uat
+          - live
+      image_digest:
+        description: Optional immutable Artifact Registry image digest (sha256:...) to promote without rebuilding
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-otto-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-target:
+    name: Resolve target environment
+    runs-on: ubuntu-latest
+    outputs:
+      env: ${{ steps.target.outputs.env }}
+      url: ${{ steps.target.outputs.url }}
+      d1_id: ${{ steps.target.outputs.d1_id }}
+      max_instances: ${{ steps.target.outputs.max_instances }}
+    steps:
+      - id: target
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET="${{ inputs.environment }}"
+          elif [ "${{ github.ref }}" = "refs/heads/develop" ]; then
+            TARGET="dev"
+          elif [ "${{ github.ref }}" = "refs/heads/uat" ] || [[ "${{ github.ref }}" == refs/tags/v*-rc* ]]; then
+            TARGET="uat"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TARGET="live"
+          else
+            echo "::error::Unsupported trigger ref: ${{ github.ref }}"
+            exit 1
+          fi
+
+          case "$TARGET" in
+            dev)
+              echo "url=https://dev.otto.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "d1_id=cf7c03f6-d9a9-4f17-a068-a53bdd607c32" >> "$GITHUB_OUTPUT"
+              echo "max_instances=2" >> "$GITHUB_OUTPUT"
+              ;;
+            uat)
+              echo "url=https://uat.otto.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "d1_id=db601fc2-1942-4925-894b-78d52ce6c0b4" >> "$GITHUB_OUTPUT"
+              echo "max_instances=3" >> "$GITHUB_OUTPUT"
+              ;;
+            live)
+              echo "url=https://otto.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "d1_id=df7345f3-e47f-46d9-9592-ac397e692fbe" >> "$GITHUB_OUTPUT"
+              echo "max_instances=10" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+          echo "env=$TARGET" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Test web app, render worker, and security guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Security guards & Cloud Run worker tests
+        run: |
+          python3 tools/security_guards.py
+          python3 -m unittest discover -s services/latex-worker/tests -v
+      - name: Install, typecheck, test, and build Cloudflare Worker app
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run cf-typegen
+          npm run typecheck
+          npm test
+          npm run build
+
+  deploy-gcp-render:
+    name: Deploy private Cloud Run render worker (${{ needs.resolve-target.outputs.env }})
+    needs: [resolve-target, verify]
+    environment: ${{ needs.resolve-target.outputs.env }}
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'otto-platform-nz' }}
+      GCP_REGION: australia-southeast1
+      AR_REPO: otto-images
+      TARGET_ENV: ${{ needs.resolve-target.outputs.env }}
+      CLOUDSDK_CORE_INTERACTIVE_UX_STYLE: OFF
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Authenticate to GCP via keyless Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SA_EMAIL }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build or promote immutable render-worker image
+        id: image
+        run: |
+          IMAGE_BASE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/otto-render-worker"
+          if [ -n "${{ inputs.image_digest }}" ]; then
+            echo "uri=${IMAGE_BASE}@${{ inputs.image_digest }}" >> "$GITHUB_OUTPUT"
+          else
+            gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+            TAG="${GITHUB_SHA}"
+            docker build -f services/latex-worker/Dockerfile -t "${IMAGE_BASE}:${TAG}" .
+            docker push "${IMAGE_BASE}:${TAG}"
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_BASE}:${TAG}")
+            echo "uri=${DIGEST}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy private scale-to-zero Cloud Run service
+        run: |
+          gcloud run deploy "otto-render-${TARGET_ENV}" \
+            --project="${GCP_PROJECT_ID}" \
+            --region="${GCP_REGION}" \
+            --image="${{ steps.image.outputs.uri }}" \
+            --service-account="otto-render-runtime@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
+            --invoker-iam-check \
+            --min-instances=0 \
+            --max-instances="${{ needs.resolve-target.outputs.max_instances }}" \
+            --cpu=1 \
+            --memory=1Gi \
+            --timeout=120 \
+            --set-secrets="OTTO_WORKER_TOKEN=otto-worker-token-${TARGET_ENV}:latest" \
+            --quiet
+
+  deploy-cloudflare-web:
+    name: Deploy Cloudflare Worker & D1 (${{ needs.resolve-target.outputs.env }})
+    needs: [resolve-target, verify, deploy-gcp-render]
+    environment: ${{ needs.resolve-target.outputs.env }}
+    runs-on: ubuntu-latest
+    env:
+      TARGET_ENV: ${{ needs.resolve-target.outputs.env }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Apply D1 migrations and deploy Worker via cf CLI
+        working-directory: apps/web
+        run: |
+          npm ci
+          npx cf d1 migrations apply "${{ needs.resolve-target.outputs.d1_id }}" --mode "${TARGET_ENV}" --dir ./drizzle
+          npx cf deploy --mode "${TARGET_ENV}"
+
+      - name: Verify live /api/health endpoint
+        run: |
+          curl --fail --silent --show-error --retry 3 --retry-delay 5 \
+            "${{ needs.resolve-target.outputs.url }}/api/health" | grep -q '"ok":true'

@@ -119,3 +119,11 @@ company_research/*.json
 
 # Brainstorm mockups (superpowers visual companion) - never ship
 .superpowers/
+
+# Otto web platform (Cloudflare Workers + Vite local build/secret outputs)
+apps/web/dist/
+apps/web/.wrangler/
+apps/web/.cloudflare/
+apps/web/.dev.vars
+apps/web/.dev.vars.*
+
