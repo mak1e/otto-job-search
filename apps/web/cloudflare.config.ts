@@ -29,7 +29,7 @@ const MODE_SPECS: Record<TargetMode, ModeSpec> = {
     d1Id: "cf7c03f6-d9a9-4f17-a068-a53bdd607c32",
     r2Name: "otto-files-dev",
     workflowName: "otto-apply-workflow-dev",
-    cloudRunRenderUrl: "https://otto-render-dev-REPLACE_HASH-ts.a.run.app",
+    cloudRunRenderUrl: "https://otto-render-dev-cekqxchsyq-ts.a.run.app",
     aiGatewayBaseUrl: "https://gateway.ai.cloudflare.com/v1/0812e2747b45ce6cd834d09243af59b2/otto-gw-dev",
   },
   uat: {
