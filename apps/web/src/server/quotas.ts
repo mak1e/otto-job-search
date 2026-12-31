@@ -27,6 +27,48 @@ export const DAILY_QUOTA_LIMITS: Record<PlanTier, Record<QuotaAction, number>> =
   },
 };
 
+export const R2_FREE_TIER_GUARD = {
+  /** Hard stop at 8 GB (80% of Cloudflare R2's 10 GB/mo permanent free tier) to prevent surprise bills. */
+  maxTotalBytes: 8 * 1024 * 1024 * 1024,
+  /** Structured warning threshold at 6 GB (60% of free tier). */
+  warnTotalBytes: 6 * 1024 * 1024 * 1024,
+  /** Max size of a single PDF or text artifact (5 MB). */
+  maxSingleObjectBytes: 5 * 1024 * 1024,
+  maxUserBytesByTier: {
+    free: 25 * 1024 * 1024,
+    pro: 250 * 1024 * 1024,
+    admin: 1024 * 1024 * 1024,
+  } satisfies Record<PlanTier, number>,
+} as const;
+
+export type R2BudgetResult =
+  | { allowed: true; warn: boolean; remainingGlobalBytes: number }
+  | { allowed: false; reason: "object_too_large" | "user_quota_exceeded" | "r2_free_tier_ceiling" };
+
+export function evaluateR2StorageBudget(params: {
+  totalStoredBytes: number;
+  userStoredBytes: number;
+  incomingBytes: number;
+  planTier: PlanTier;
+}): R2BudgetResult {
+  if (params.incomingBytes > R2_FREE_TIER_GUARD.maxSingleObjectBytes) {
+    return { allowed: false, reason: "object_too_large" };
+  }
+  const userCap = R2_FREE_TIER_GUARD.maxUserBytesByTier[params.planTier];
+  if (params.userStoredBytes + params.incomingBytes > userCap) {
+    return { allowed: false, reason: "user_quota_exceeded" };
+  }
+  const projectedTotal = params.totalStoredBytes + params.incomingBytes;
+  if (projectedTotal > R2_FREE_TIER_GUARD.maxTotalBytes) {
+    return { allowed: false, reason: "r2_free_tier_ceiling" };
+  }
+  return {
+    allowed: true,
+    warn: projectedTotal >= R2_FREE_TIER_GUARD.warnTotalBytes,
+    remainingGlobalBytes: R2_FREE_TIER_GUARD.maxTotalBytes - projectedTotal,
+  };
+}
+
 export function utcDayKey(now: Date = new Date()): string {
   return now.toISOString().slice(0, 10);
 }

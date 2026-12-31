@@ -9,6 +9,7 @@ import {
   evaluateAnzEligibilityGate,
   MARKET_PACKS,
 } from "../src/server/markets/registry";
+import { evaluateR2StorageBudget, R2_FREE_TIER_GUARD } from "../src/server/quotas";
 import { CandidateProfileInputSchema, EvaluateJobRequestSchema } from "../src/shared/domain";
 
 describe("Vertex AI Multi-Model Router", () => {
@@ -145,5 +146,56 @@ describe("Domain Schema Validation", () => {
     });
     expect(parsed.locale).toBe("en-NZ");
     expect(parsed.salaryCurrency).toBe("NZD");
+  });
+});
+
+describe("R2 Free-Tier Storage Guard", () => {
+  it("allows normal CV/cover uploads under 6 GB without warning and warns between 6 GB and 8 GB", () => {
+    const ok = evaluateR2StorageBudget({
+      totalStoredBytes: 100 * 1024 * 1024,
+      userStoredBytes: 1 * 1024 * 1024,
+      incomingBytes: 250 * 1024,
+      planTier: "free",
+    });
+    expect(ok.allowed).toBe(true);
+    if (ok.allowed) expect(ok.warn).toBe(false);
+
+    const warn = evaluateR2StorageBudget({
+      totalStoredBytes: R2_FREE_TIER_GUARD.warnTotalBytes,
+      userStoredBytes: 0,
+      incomingBytes: 250 * 1024,
+      planTier: "free",
+    });
+    expect(warn.allowed).toBe(true);
+    if (warn.allowed) expect(warn.warn).toBe(true);
+  });
+
+  it("blocks uploads that would cross the 8 GB free-tier ceiling, per-user cap, or 5 MB object cap", () => {
+    expect(
+      evaluateR2StorageBudget({
+        totalStoredBytes: R2_FREE_TIER_GUARD.maxTotalBytes,
+        userStoredBytes: 0,
+        incomingBytes: 1024,
+        planTier: "admin",
+      }),
+    ).toEqual({ allowed: false, reason: "r2_free_tier_ceiling" });
+
+    expect(
+      evaluateR2StorageBudget({
+        totalStoredBytes: 0,
+        userStoredBytes: R2_FREE_TIER_GUARD.maxUserBytesByTier.free,
+        incomingBytes: 1024,
+        planTier: "free",
+      }),
+    ).toEqual({ allowed: false, reason: "user_quota_exceeded" });
+
+    expect(
+      evaluateR2StorageBudget({
+        totalStoredBytes: 0,
+        userStoredBytes: 0,
+        incomingBytes: R2_FREE_TIER_GUARD.maxSingleObjectBytes + 1,
+        planTier: "pro",
+      }),
+    ).toEqual({ allowed: false, reason: "object_too_large" });
   });
 });
